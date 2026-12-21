@@ -52,8 +52,10 @@ runworkers(int n, int *tix, int duration, int *counts, int *elapsed)
 
       // keep the cpu busy
       volatile unsigned long x = 0;
-      for (;;)
+      for (;;) {
         x++;
+        (void)x; // read x so newer gcc does not flag it as set-but-unused
+      }
     }
     pids[made++] = pid;
   }
