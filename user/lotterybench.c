@@ -11,31 +11,30 @@ experiment(int mode, int duration, int repeats, char *config)
   int n = 3, counts[3], elapsed, run, i, tickets;
   char *name = mode == 1 ? "lottery" : "rr";
 
-  if(strcmp(config, "equal") == 0){
+  if (strcmp(config, "equal") == 0) {
     tix[1] = 10;
     tix[2] = 10;
-  } else if(strcmp(config, "inherit") == 0){
+  } else if (strcmp(config, "inherit") == 0) {
     n = 2;
     tix[0] = 0;
     tix[1] = 10;
-  } else if(strcmp(config, "unequal") != 0){
+  } else if (strcmp(config, "unequal") != 0) {
     return -1;
   }
 
-  if(setscheduler(mode) < 0 || settickets(n == 2 ? 30 : 10) < 0)
+  if (setscheduler(mode) < 0 || settickets(n == 2 ? 30 : 10) < 0)
     return -1;
 
-  for(run = 1; run <= repeats; run++){
-    if(runworkers(n, tix, duration, counts, &elapsed) < 0){
+  for (run = 1; run <= repeats; run++) {
+    if (runworkers(n, tix, duration, counts, &elapsed) < 0) {
       printf("benchmark failed: %s %s run %d\n", name, config, run);
       return -1;
     }
     // print raw data for the host analysis script
-    for(i = 0; i < n; i++){
+    for (i = 0; i < n; i++) {
       tickets = tix[i] == 0 ? 30 : tix[i];
-      printf("BENCH,%s,%d,%s,%d,%d,%d,%d,%d\n",
-             name, duration, config, run, i + 1, tickets,
-             counts[i], elapsed);
+      printf("BENCH,%s,%d,%s,%d,%d,%d,%d,%d\n", name, duration, config, run,
+             i + 1, tickets, counts[i], elapsed);
     }
   }
   return 0;
@@ -47,14 +46,14 @@ all(void)
 {
   int times[3] = {100, 300, 600};
   int mode, i;
-  for(mode = 1; mode >= 0; mode--){
-    for(i = 0; i < 3; i++){
-      if(experiment(mode, times[i], 5, "unequal") < 0)
+  for (mode = 1; mode >= 0; mode--) {
+    for (i = 0; i < 3; i++) {
+      if (experiment(mode, times[i], 5, "unequal") < 0)
         return -1;
-      if(experiment(mode, times[i], 5, "equal") < 0)
+      if (experiment(mode, times[i], 5, "equal") < 0)
         return -1;
     }
-    if(experiment(mode, 300, 5, "inherit") < 0)
+    if (experiment(mode, 300, 5, "inherit") < 0)
       return -1;
   }
   return 0;
@@ -65,22 +64,22 @@ main(int argc, char *argv[])
 {
   int mode, duration, repeats, result;
   int old = setscheduler(1);
-  if(old < 0)
+  if (old < 0)
     exit(1);
 
-  if(argc == 2 && strcmp(argv[1], "all") == 0){
+  if (argc == 2 && strcmp(argv[1], "all") == 0) {
     result = all();
-  } else if(argc == 5){
-    if(strcmp(argv[1], "lottery") == 0)
+  } else if (argc == 5) {
+    if (strcmp(argv[1], "lottery") == 0)
       mode = 1;
-    else if(strcmp(argv[1], "rr") == 0)
+    else if (strcmp(argv[1], "rr") == 0)
       mode = 0;
     else
       mode = -1;
     duration = atoi(argv[2]);
     repeats = atoi(argv[3]);
-    if(mode < 0 || duration < 1 || duration > 10000 ||
-       repeats < 1 || repeats > 100)
+    if (mode < 0 || duration < 1 || duration > 10000 || repeats < 1 ||
+        repeats > 100)
       result = -1;
     else
       result = experiment(mode, duration, repeats, argv[4]);
@@ -88,7 +87,7 @@ main(int argc, char *argv[])
     result = -1;
   }
   setscheduler(old);
-  if(result < 0){
+  if (result < 0) {
     printf("usage: lotterybench all\n");
     printf("or: lotterybench lottery|rr ticks repeats unequal|equal|inherit\n");
     printf("BENCH FAILED\n");

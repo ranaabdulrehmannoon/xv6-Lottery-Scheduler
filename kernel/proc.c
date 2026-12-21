@@ -43,7 +43,6 @@ proc_mapstacks(pagetable_t kpgtbl)
   }
 }
 
-
 // the seed must never be zero or it will give zero forever
 static uint rand_state = 2463534242U;
 static struct spinlock randlock;
@@ -57,7 +56,7 @@ setscheduler(int mode)
 {
   int old;
 
-  if(mode != 0 && mode != 1)
+  if (mode != 0 && mode != 1)
     return -1;
   acquire(&schedlock);
   old = schedmode;
@@ -502,33 +501,33 @@ scheduler(void)
     intr_off();
 
     // original round robin policy
-    if(getscheduler() == 0){
+    if (getscheduler() == 0) {
       int found = 0;
-      for(p = proc; p < &proc[NPROC]; p++){
+      for (p = proc; p < &proc[NPROC]; p++) {
         acquire(&p->lock);
-        if(p->state == RUNNABLE){
+        if (p->state == RUNNABLE) {
           runproc(c, p);
           found = 1;
         }
         release(&p->lock);
-        if(getscheduler() != 0)
+        if (getscheduler() != 0)
           break;
       }
-      if(found == 0 && getscheduler() == 0)
+      if (found == 0 && getscheduler() == 0)
         asm volatile("wfi");
       continue;
     }
 
     // add up tickets of runnable processes
     int total = 0;
-    for(p = proc; p < &proc[NPROC]; p++){
+    for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-      if(p->state == RUNNABLE)
+      if (p->state == RUNNABLE)
         total += p->tickets;
       release(&p->lock);
     }
 
-    if(total == 0){
+    if (total == 0) {
       asm volatile("wfi");
       continue;
     }
@@ -536,11 +535,11 @@ scheduler(void)
     // pick the winning ticket
     int winner = krand() % total;
     int running_total = 0;
-    for(p = proc; p < &proc[NPROC]; p++){
+    for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-      if(p->state == RUNNABLE){
+      if (p->state == RUNNABLE) {
         running_total += p->tickets;
-        if(running_total > winner){
+        if (running_total > winner) {
           runproc(c, p);
           release(&p->lock);
           break;

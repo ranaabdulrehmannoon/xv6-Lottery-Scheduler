@@ -162,10 +162,9 @@ sys_sampleticks(void)
   argaddr(0, &pidaddr);
   argint(1, &n);
   argaddr(2, &countaddr);
-  if(n < 1 || n > 3)
+  if (n < 1 || n > 3)
     return -1;
-  if(copyin(p->pagetable, p->sz, (char *)pids, pidaddr,
-            n * sizeof(int)) < 0)
+  if (copyin(p->pagetable, p->sz, (char *)pids, pidaddr, n * sizeof(int)) < 0)
     return -1;
 
   // prevent a timer interrupt between the readings
@@ -173,17 +172,17 @@ sys_sampleticks(void)
   acquire(&tickslock);
   now = ticks;
   release(&tickslock);
-  for(i = 0; i < n; i++){
+  for (i = 0; i < n; i++) {
     counts[i] = getticks(pids[i]);
-    if(counts[i] < 0){
+    if (counts[i] < 0) {
       pop_off();
       return -1;
     }
   }
   pop_off();
 
-  if(copyout(p->pagetable, p->sz, countaddr, (char *)counts,
-             n * sizeof(int)) < 0)
+  if (copyout(p->pagetable, p->sz, countaddr, (char *)counts, n * sizeof(int)) <
+      0)
     return -1;
   return now;
 }

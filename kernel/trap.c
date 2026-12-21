@@ -168,9 +168,9 @@ clockintr()
 {
   // count a tick only for the running process
   struct proc *p = myproc();
-  if(p != 0){
+  if (p != 0) {
     acquire(&p->lock);
-    if(p->state == RUNNING)
+    if (p->state == RUNNING)
       p->runticks++;
     release(&p->lock);
   }

@@ -15,5 +15,5 @@
 
 // lottery scheduler settings
 #define DEFAULT_TICKETS 10
-#define MIN_TICKETS 1
-#define MAX_TICKETS 100
+#define MIN_TICKETS     1
+#define MAX_TICKETS     100
