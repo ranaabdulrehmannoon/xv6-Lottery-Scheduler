@@ -1,0 +1,1006 @@
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -47,6 +47,34 @@
+ // the seed must never be zero or it will give zero forever
+ static uint rand_state = 2463534242U;
+ static struct spinlock randlock;
++
++// scheduler mode: 0 for round robin, 1 for lottery
++static int schedmode = 1;
++static struct spinlock schedlock;
++
++int
++setscheduler(int mode)
++{
++  int old;
++
++  if(mode != 0 && mode != 1)
++    return -1;
++  acquire(&schedlock);
++  old = schedmode;
++  schedmode = mode;
++  release(&schedlock);
++  return old;
++}
++
++static int
++getscheduler(void)
++{
++  int mode;
++  acquire(&schedlock);
++  mode = schedmode;
++  release(&schedlock);
++  return mode;
++}
+ 
+ // xorshift32 random number generator
+ static uint
+@@ -72,6 +100,7 @@
+   struct proc *p;
+ 
+   initlock(&randlock, "rand");
++  initlock(&schedlock, "scheduler");
+ 
+   initlock(&pid_lock, "nextpid");
+   initlock(&wait_lock, "wait_lock");
+@@ -449,8 +478,18 @@
+   }
+ }
+ 
+-// lottery scheduling each CPU calls scheduler() after setting itself up.
+-// Scheduler never returns. It draw a random winning ticket number, swtch to the process that holds the winning ticket.
++// run one process with its lock held
++static void
++runproc(struct cpu *c, struct proc *p)
++{
++  p->state = RUNNING;
++  c->proc = p;
++  swtch(&c->context, &p->context);
++  mycpu()->intena = 0;
++  c->proc = 0;
++}
++
++// choose the next process using the selected policy
+ void
+ scheduler(void)
+ {
+@@ -462,49 +501,49 @@
+     intr_on();
+     intr_off();
+ 
+-    // Add up tickets of all runnable processes
++    // original round robin policy
++    if(getscheduler() == 0){
++      int found = 0;
++      for(p = proc; p < &proc[NPROC]; p++){
++        acquire(&p->lock);
++        if(p->state == RUNNABLE){
++          runproc(c, p);
++          found = 1;
++        }
++        release(&p->lock);
++        if(getscheduler() != 0)
++          break;
++      }
++      if(found == 0 && getscheduler() == 0)
++        asm volatile("wfi");
++      continue;
++    }
++
++    // add up tickets of runnable processes
+     int total = 0;
+-    for (p = proc; p < &proc[NPROC]; p++) {
++    for(p = proc; p < &proc[NPROC]; p++){
+       acquire(&p->lock);
+-      if (p->state == RUNNABLE)
++      if(p->state == RUNNABLE)
+         total += p->tickets;
+       release(&p->lock);
+     }
+ 
+-    // nothing is runnable so wait for an interrupt
+-    if (total == 0) {
++    if(total == 0){
+       asm volatile("wfi");
+       continue;
+     }
+ 
+-    // pick a winning number from 0 to total minus 1
++    // pick the winning ticket
+     int winner = krand() % total;
+-
+-    // walk the table with a running total
+     int running_total = 0;
+-    for (p = proc; p < &proc[NPROC]; p++) {
++    for(p = proc; p < &proc[NPROC]; p++){
+       acquire(&p->lock);
+-      if (p->state == RUNNABLE) {
++      if(p->state == RUNNABLE){
+         running_total += p->tickets;
+-
+-    // first process where running total passes the winner
+-      if (running_total > winner) {
+-   // Switch to chosen process.  It is the process's job
+-   // to release its lock and then reacquire it
+-   // before jumping back to us.
+-         p->state = RUNNING;
+-          p->runticks++; // count this selection
+-          c->proc = p;
+-       swtch(&c->context, &p->context);
+-
+-// Don't re-enable interrupts on release.
+-          mycpu()->intena = 0;
+-
+-          // Process is done running for now.
+-          // It should have changed its p->state before coming back.
+-          c->proc = 0;
++        if(running_total > winner){
++          runproc(c, p);
+           release(&p->lock);
+-          break; // go and hold a new lottery
++          break;
+         }
+       }
+       release(&p->lock);
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -88,6 +88,8 @@
+   int killed;           // If non-zero, have been killed
+   int xstate;           // Exit status to be returned to parent's wait
+   int pid;              // Process ID
++  int tickets;          // lottery tickets
++  uint runticks;        // cpu timer ticks
+ 
+   // wait_lock must be held when using this:
+   struct proc *parent; // Parent process
+@@ -101,6 +103,4 @@
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
+-  int tickets;                 // no of lottery tickets this process owns
+-  uint runticks;               // no of times the scheduler picked this process
+ };
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -166,6 +166,15 @@
+ void
+ clockintr()
+ {
++  // count a tick only for the running process
++  struct proc *p = myproc();
++  if(p != 0){
++    acquire(&p->lock);
++    if(p->state == RUNNING)
++      p->runticks++;
++    release(&p->lock);
++  }
++
+   if (cpuid() == 0) {
+     acquire(&tickslock);
+     ticks++;
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -124,7 +124,10 @@
+   if (n < MIN_TICKETS || n > MAX_TICKETS)
+     return -1;
+ 
+-  myproc()->tickets = n;
++  struct proc *p = myproc();
++  acquire(&p->lock);
++  p->tickets = n;
++  release(&p->lock);
+   return 0;
+ }
+ 
+@@ -137,3 +140,50 @@
+   argint(0, &pid);
+   return getticks(pid);
+ }
++
++// change the scheduler and return the old mode
++uint64
++sys_setscheduler(void)
++{
++  int mode;
++  argint(0, &mode);
++  return setscheduler(mode);
++}
++
++// read worker counters at one point in time on one cpu
++uint64
++sys_sampleticks(void)
++{
++  uint64 pidaddr, countaddr;
++  int n, i, now;
++  int pids[3], counts[3];
++  struct proc *p = myproc();
++
++  argaddr(0, &pidaddr);
++  argint(1, &n);
++  argaddr(2, &countaddr);
++  if(n < 1 || n > 3)
++    return -1;
++  if(copyin(p->pagetable, p->sz, (char *)pids, pidaddr,
++            n * sizeof(int)) < 0)
++    return -1;
++
++  // prevent a timer interrupt between the readings
++  push_off();
++  acquire(&tickslock);
++  now = ticks;
++  release(&tickslock);
++  for(i = 0; i < n; i++){
++    counts[i] = getticks(pids[i]);
++    if(counts[i] < 0){
++      pop_off();
++      return -1;
++    }
++  }
++  pop_off();
++
++  if(copyout(p->pagetable, p->sz, countaddr, (char *)counts,
++             n * sizeof(int)) < 0)
++    return -1;
++  return now;
++}
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -83,6 +83,7 @@
+ void            kexit(int);
+ int             kfork(void);
+ int             getticks(int);
++int             setscheduler(int);
+ int             growproc(int);
+ void            proc_mapstacks(pagetable_t);
+ pagetable_t     proc_pagetable(struct proc *);
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -23,3 +23,6 @@
+ #define SYS_sync   22
+ #define SYS_settickets 23
+ #define SYS_getticks   24
++
++#define SYS_setscheduler 25
++#define SYS_sampleticks 26
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -105,6 +105,8 @@
+ extern uint64 sys_sync(void);
+ extern uint64 sys_settickets(void);
+ extern uint64 sys_getticks(void);
++extern uint64 sys_setscheduler(void);
++extern uint64 sys_sampleticks(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -134,6 +136,8 @@
+   [SYS_sync]    = sys_sync,
+   [SYS_settickets] = sys_settickets,
+   [SYS_getticks]   = sys_getticks,
++  [SYS_setscheduler] = sys_setscheduler,
++  [SYS_sampleticks] = sys_sampleticks,
+   // clang-format on
+ };
+ 
+--- a/user/user.h
++++ b/user/user.h
+@@ -25,6 +25,8 @@
+ int pause(int);
+ int settickets(int);
+ int getticks(int);
++int setscheduler(int);
++int sampleticks(int *, int, int *);
+ int uptime(void);
+ int sync(void);
+ 
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -45,3 +45,6 @@
+ entry("sync");
+ entry("settickets");
+ entry("getticks");
++
++entry("setscheduler");
++entry("sampleticks");
+--- a/user/user.ld
++++ b/user/user.ld
+@@ -1,4 +1,5 @@
+ OUTPUT_ARCH( "riscv" )
++ENTRY( start )
+ 
+ SECTIONS
+ {
+--- a/user/lotterytest.c
++++ b/user/lotterytest.c
+@@ -1,82 +1,86 @@
+ #include "kernel/types.h"
+ #include "kernel/stat.h"
+ #include "user/user.h"
++#include "user/lotterywork.h"
+ 
+-// start n children that burn cpu forever and the parent sleeps for duration ticks then reads each child counter
+-static void
+-run(int n, int *tix, int duration)
++// run one core test and print the measured shares
++static int
++run(int n, int *tix, int inherited, int duration)
+ {
+-  int pids[8];
+-  int ticks[8];
+-  int total = 0;
+-  int i;
++  int ticks[3], elapsed, total = 0;
++  int i, tickets, share;
+ 
++  if(runworkers(n, tix, duration, ticks, &elapsed) < 0){
++    printf("worker test failed\n");
++    return -1;
++  }
++  for(i = 0; i < n; i++)
++    total += ticks[i];
+   for(i = 0; i < n; i++){
+-    int pid = fork();
+-    if(pid == 0){
+-      // child sets its own tickets unless told to inherit
+-      if(tix[i] > 0){
+-        if(settickets(tix[i]) < 0){
+-          printf("settickets failed in child\n");
+-          exit(1);
+-        }
+-      }
+-      // cpu bound work that never ends
+-      volatile unsigned long x = 0;
+-      for(;;)
+-        x++;
+-    }
+-    pids[i] = pid;
++    tickets = tix[i] == 0 ? inherited : tix[i];
++    share = 10000 * ticks[i] / total;
++    printf("  process %d tickets %d ticks %d share %d.%d%d percent\n",
++           i + 1, tickets, ticks[i], share / 100,
++           (share / 10) % 10, share % 10);
+   }
++  printf("  elapsed %d ticks, worker total %d\n", elapsed, total);
++  return 0;
++}
+ 
+-  // parent sleeps so it does not compete for the cpu
+-  pause(duration);
+-
+-  // read the counters before killing the children
+-  for(i = 0; i < n; i++){
+-    ticks[i] = getticks(pids[i]);
+-    total += ticks[i];
+-  }
+-
+-  for(i = 0; i < n; i++){
+-    printf("  pid %d tickets %d ticks %d share %d percent\n",
+-           pids[i], tix[i], ticks[i],
+-           total > 0 ? (100 * ticks[i]) / total : 0);
+-  }
+-
+-  // stop the children and collect them
+-  for(i = 0; i < n; i++)
+-    kill(pids[i]);
+-  for(i = 0; i < n; i++)
+-    wait(0);
++static int
++check(char *name, int got, int expected)
++{
++  printf("%s returned %d expected %d\n", name, got, expected);
++  return got != expected;
+ }
+ 
+ int
+ main(int argc, char *argv[])
+ {
+-  // how many ticks each test runs and  one tick is about one tenth of a second
+-  int duration = 300;
++  int duration = 300, failed = 0;
+   if(argc > 1)
+     duration = atoi(argv[1]);
++  if(argc > 2 || duration < 1 || duration > 10000){
++    printf("usage: lotterytest [ticks from 1 to 10000]\n");
++    exit(1);
++  }
++  int old = setscheduler(1);
++  if(old < 0)
++    exit(1);
+ 
+-  printf("Test 1 tickets 10 20 30 ideal share will be 17 33 50 percent\n");
++  printf("test 1: unequal tickets, ideal 16.67 33.33 50\n");
+   int t1[3] = {10, 20, 30};
+-  run(3, t1, duration);
++  failed |= run(3, t1, 10, duration) < 0;
+ 
+-  printf("Test 2 has equal tickets 10 10 10 for processes and so ideal share will be 33 percent each\n");
++  printf("test 2: equal tickets, ideal 33.33 each\n");
+   int t2[3] = {10, 10, 10};
+-  run(3, t2, duration);
++  failed |= run(3, t2, 10, duration) < 0;
+ 
+-  printf("Doing test 3 with some invalid values\n");
+-  printf("settickets(0) returned %d expected -1\n", settickets(0));
+-  printf("settickets(-5) returned %d expected -1\n", settickets(-5));
+-   printf("  settickets(50) returned %d expected 0\n", settickets(50));
+-  printf("  getticks(9999) returned %d expected -1\n", getticks(9999));
++  printf("test 3: system call checks\n");
++  failed |= check("settickets(0)", settickets(0), -1);
++  failed |= check("settickets(-5)", settickets(-5), -1);
++  failed |= check("settickets(101)", settickets(101), -1);
++  failed |= check("settickets(1)", settickets(1), 0);
++  failed |= check("settickets(100)", settickets(100), 0);
++  failed |= check("getticks(-1)", getticks(-1), -1);
++  failed |= check("setscheduler(2)", setscheduler(2), -1);
++  failed |= check("setscheduler(0)", setscheduler(0), 1);
++  failed |= check("setscheduler(1)", setscheduler(1), 0);
++  int pid = getpid(), count;
++  failed |= check("sampleticks invalid length", sampleticks(&pid, 0, &count), -1);
++  int badpid = -1;
++  failed |= check("sampleticks invalid pid", sampleticks(&badpid, 1, &count), -1);
+ 
+-  printf("In test 4 inheritance parent 30 child one inherits child two has 10\n");
+-  settickets(30);
++  printf("test 4: inheritance, ideal 75 25\n");
++  failed |= check("settickets(30)", settickets(30), 0);
++  // a rejected value must leave the parent's tickets unchanged
++  failed |= check("settickets(101)", settickets(101), -1);
+   int t4[2] = {0, 10};
+-  run(2, t4, duration);
+-
+-  exit(0);
++  failed |= run(2, t4, 30, duration) < 0;
++  setscheduler(old);
++  if(failed)
++    printf("CORE CHECKS FAILED\n");
++  else
++    printf("CORE CALLS AND WORKER CHECKS PASSED\n");
++  exit(failed != 0);
+ }
+--- /dev/null
++++ b/user/lotterywork.h
+@@ -0,0 +1,102 @@
++#ifndef LOTTERYWORK_H
++#define LOTTERYWORK_H
++
++// close a pipe end and mark it as closed
++static void
++closeend(int *fd)
++{
++  if(*fd >= 0){
++    close(*fd);
++    *fd = -1;
++  }
++}
++
++// start workers and measure their cpu ticks
++static int
++runworkers(int n, int *tix, int duration, int *counts, int *elapsed)
++{
++  int ready[2] = {-1, -1};
++  int gate[2] = {-1, -1};
++  int pids[3], before[3], after[3];
++  int made = 0, result = -1;
++  int start, end, i, pid, total = 0;
++  char ch;
++
++  if(n < 1 || n > 3 || duration < 1)
++    return -1;
++  if(pipe(ready) < 0)
++    return -1;
++  if(pipe(gate) < 0){
++    close(ready[0]);
++    close(ready[1]);
++    return -1;
++  }
++
++  // create all workers before starting the test
++  for(i = 0; i < n; i++){
++    pid = fork();
++    if(pid < 0)
++      goto done;
++    if(pid == 0){
++      close(ready[0]);
++      close(gate[1]);
++      ch = 'r';
++      if(tix[i] > 0 && settickets(tix[i]) < 0)
++        ch = 'e';
++      if(write(ready[1], &ch, 1) != 1 || ch == 'e')
++        exit(1);
++      close(ready[1]);
++      if(read(gate[0], &ch, 1) != 0)
++        exit(1);
++      close(gate[0]);
++
++      // keep the cpu busy
++      volatile unsigned long x = 0;
++      for(;;)
++        x++;
++    }
++    pids[made++] = pid;
++  }
++
++  closeend(&ready[1]);
++  closeend(&gate[0]);
++  for(i = 0; i < n; i++){
++    if(read(ready[0], &ch, 1) != 1 || ch != 'r')
++      goto done;
++  }
++  closeend(&ready[0]);
++
++  // open the gate and take the starting snapshot
++  closeend(&gate[1]);
++  start = sampleticks(pids, n, before);
++  if(start < 0 || pause(duration) < 0)
++    goto done;
++  end = sampleticks(pids, n, after);
++  if(end < start || end - start < duration)
++    goto done;
++
++  // subtract the setup ticks from the final counts
++  *elapsed = end - start;
++  for(i = 0; i < n; i++){
++    counts[i] = after[i] - before[i];
++    if(counts[i] < 0)
++      goto done;
++    total += counts[i];
++  }
++  if(total > 0 && total <= *elapsed)
++    result = 0;
++
++done:
++  // stop and collect every child even on failure
++  for(i = 0; i < made; i++)
++    kill(pids[i]);
++  closeend(&ready[0]);
++  closeend(&ready[1]);
++  closeend(&gate[0]);
++  closeend(&gate[1]);
++  for(i = 0; i < made; i++)
++    wait(0);
++  return result;
++}
++
++#endif
+--- /dev/null
++++ b/user/lotterybench.c
+@@ -0,0 +1,99 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++#include "user/lotterywork.h"
++
++// repeat one workload with one scheduling policy
++static int
++experiment(int mode, int duration, int repeats, char *config)
++{
++  int tix[3] = {10, 20, 30};
++  int n = 3, counts[3], elapsed, run, i, tickets;
++  char *name = mode == 1 ? "lottery" : "rr";
++
++  if(strcmp(config, "equal") == 0){
++    tix[1] = 10;
++    tix[2] = 10;
++  } else if(strcmp(config, "inherit") == 0){
++    n = 2;
++    tix[0] = 0;
++    tix[1] = 10;
++  } else if(strcmp(config, "unequal") != 0){
++    return -1;
++  }
++
++  if(setscheduler(mode) < 0 || settickets(n == 2 ? 30 : 10) < 0)
++    return -1;
++
++  for(run = 1; run <= repeats; run++){
++    if(runworkers(n, tix, duration, counts, &elapsed) < 0){
++      printf("benchmark failed: %s %s run %d\n", name, config, run);
++      return -1;
++    }
++    // print raw data for the host analysis script
++    for(i = 0; i < n; i++){
++      tickets = tix[i] == 0 ? 30 : tix[i];
++      printf("BENCH,%s,%d,%s,%d,%d,%d,%d,%d\n",
++             name, duration, config, run, i + 1, tickets,
++             counts[i], elapsed);
++    }
++  }
++  return 0;
++}
++
++// run all required comparisons without rebooting
++static int
++all(void)
++{
++  int times[3] = {100, 300, 600};
++  int mode, i;
++  for(mode = 1; mode >= 0; mode--){
++    for(i = 0; i < 3; i++){
++      if(experiment(mode, times[i], 5, "unequal") < 0)
++        return -1;
++      if(experiment(mode, times[i], 5, "equal") < 0)
++        return -1;
++    }
++    if(experiment(mode, 300, 5, "inherit") < 0)
++      return -1;
++  }
++  return 0;
++}
++
++int
++main(int argc, char *argv[])
++{
++  int mode, duration, repeats, result;
++  int old = setscheduler(1);
++  if(old < 0)
++    exit(1);
++
++  if(argc == 2 && strcmp(argv[1], "all") == 0){
++    result = all();
++  } else if(argc == 5){
++    if(strcmp(argv[1], "lottery") == 0)
++      mode = 1;
++    else if(strcmp(argv[1], "rr") == 0)
++      mode = 0;
++    else
++      mode = -1;
++    duration = atoi(argv[2]);
++    repeats = atoi(argv[3]);
++    if(mode < 0 || duration < 1 || duration > 10000 ||
++       repeats < 1 || repeats > 100)
++      result = -1;
++    else
++      result = experiment(mode, duration, repeats, argv[4]);
++  } else {
++    result = -1;
++  }
++  setscheduler(old);
++  if(result < 0){
++    printf("usage: lotterybench all\n");
++    printf("or: lotterybench lottery|rr ticks repeats unequal|equal|inherit\n");
++    printf("BENCH FAILED\n");
++    exit(1);
++  }
++  printf("BENCH DONE\n");
++  exit(0);
++}
+--- a/Makefile
++++ b/Makefile
+@@ -148,6 +148,7 @@
+ 	$U/_wc\
+ 	$U/_zombie\
+ 	$U/_lotterytest\
++	$U/_lotterybench\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
+@@ -173,7 +174,7 @@
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 3
++CPUS := 1
+ endif
+ 
+ QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+--- /dev/null
++++ b/scripts/analyze.py
+@@ -0,0 +1,201 @@
++#!/usr/bin/env python3
++"""read xv6 serial output, calculate statistics and create plots"""
++import argparse
++import csv
++from collections import defaultdict
++from pathlib import Path
++from statistics import mean, stdev
++
++FIELDS = ['scheduler', 'duration', 'configuration', 'run', 'process',
++          'tickets', 'cpu_ticks', 'elapsed_ticks']
++TICKETS = {'unequal': [10, 20, 30], 'equal': [10, 10, 10],
++           'inherit': [30, 10]}
++
++
++def read_runs(log):
++    # group the worker records by experiment and repetition
++    runs = defaultdict(list)
++    for line in log.read_text(errors='replace').splitlines():
++        if not line.startswith('BENCH,'):
++            continue
++        values = line.split(',')[1:]
++        if len(values) != len(FIELDS):
++            raise ValueError('malformed benchmark row: ' + line)
++        mode, duration, config, run, process, tickets, ticks, elapsed = values
++        duration, run, process, tickets, ticks, elapsed = map(
++            int, [duration, run, process, tickets, ticks, elapsed])
++        if mode not in ('lottery', 'rr') or config not in TICKETS:
++            raise ValueError('unknown scheduler or configuration')
++        if duration < 1 or run < 1 or ticks < 0 or elapsed < duration:
++            raise ValueError('invalid timing or run number: ' + line)
++        key = (mode, duration, config, run)
++        runs[key].append((process, tickets, ticks, elapsed))
++    if not runs:
++        raise ValueError('no benchmark rows found')
++    return runs
++
++
++def calculate(runs):
++    raw = []
++    groups = defaultdict(list)
++    for (mode, duration, config, run), workers in sorted(runs.items()):
++        workers.sort()
++        expected = TICKETS[config]
++        if [w[0] for w in workers] != list(range(1, len(expected) + 1)):
++            raise ValueError(f'incomplete or duplicate workers: {mode} {duration} {config} run {run}')
++        if [w[1] for w in workers] != expected:
++            raise ValueError('incorrect worker ticket values')
++        total = sum(w[2] for w in workers)
++        elapsed = workers[0][3]
++        if total <= 0 or total > elapsed or any(w[3] != elapsed for w in workers):
++            raise ValueError('inconsistent worker counts or elapsed time')
++        for process, tickets, ticks, elapsed in workers:
++            weighted = 100 * tickets / sum(expected)
++            ideal = weighted if mode == 'lottery' else 100 / len(expected)
++            share = 100 * ticks / total
++            row = dict(zip(FIELDS, (mode, duration, config, run, process,
++                                    tickets, ticks, elapsed)))
++            row.update(worker_total=total, share=share, ideal=ideal,
++                       ticket_ideal=weighted, error=abs(share - ideal),
++                       ticket_error=abs(share - weighted))
++            raw.append(row)
++            groups[(mode, duration, config, process)].append(row)
++
++    summary = []
++    for (mode, duration, config, process), rows in sorted(groups.items()):
++        shares = [r['share'] for r in rows]
++        ideal = rows[0]['ideal']
++        avg = mean(shares)
++        summary.append(dict(scheduler=mode, duration=duration,
++                            configuration=config, process=process,
++                            tickets=rows[0]['tickets'], repetitions=len(rows),
++                            ideal=ideal, ticket_ideal=rows[0]['ticket_ideal'],
++                            mean_share=avg,
++                            std_dev=stdev(shares) if len(shares) > 1 else None,
++                            spread=max(shares) - min(shares),
++                            error_of_mean=abs(avg - ideal),
++                            mean_abs_error=mean(r['error'] for r in rows),
++                            weighted_mae=mean(r['ticket_error'] for r in rows),
++                            mean_elapsed=mean(r['elapsed_ticks'] for r in rows),
++                            mean_worker_ticks=mean(r['worker_total'] for r in rows)))
++    return raw, summary
++
++
++def save_csv(path, rows):
++    # keep full precision in the calculations and six decimals in the files
++    with path.open('w', newline='') as f:
++        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
++        writer.writeheader()
++        for row in rows:
++            writer.writerow({k: round(v, 6) if isinstance(v, float) else v
++                             for k, v in row.items()})
++
++
++def check_full(runs):
++    expected = set()
++    for mode in ('lottery', 'rr'):
++        for duration in (100, 300, 600):
++            for config in ('unequal', 'equal'):
++                for run in range(1, 6):
++                    expected.add((mode, duration, config, run))
++        for run in range(1, 6):
++            expected.add((mode, 300, 'inherit', run))
++    missing = expected - set(runs)
++    if missing:
++        raise ValueError(f'{len(missing)} required runs missing; first missing: {sorted(missing)[0]}')
++
++
++def make_plots(summary, out):
++    import matplotlib
++    matplotlib.use('Agg')
++    import matplotlib.pyplot as plt
++
++    plotdir = out / 'plots'
++    plotdir.mkdir(exist_ok=True)
++    # compare the mean shares with ideal shares for each workload
++    for config in TICKETS:
++        available = [r for r in summary if r['configuration'] == config]
++        if not available:
++            continue
++        durations = sorted({r['duration'] for r in available})
++        fig, axes = plt.subplots(len(durations), 1, figsize=(8, 3.5 * len(durations)), squeeze=False)
++        for duration, axisrow in zip(durations, axes):
++            ax = axisrow[0]
++            x = list(range(len(TICKETS[config])))
++            for mode, offset in [('lottery', -0.2), ('rr', 0.2)]:
++                rows = [r for r in available if r['duration'] == duration and r['scheduler'] == mode]
++                rows.sort(key=lambda r: r['process'])
++                if not rows:
++                    continue
++                ax.bar([i + offset for i in x], [r['mean_share'] for r in rows],
++                       width=0.36, label=mode, yerr=[r['std_dev'] or 0 for r in rows], capsize=3)
++            ax.scatter(x, [100*t/sum(TICKETS[config]) for t in TICKETS[config]],
++                       marker='D', label='ticket ideal', zorder=4)
++            ax.axhline(100 / len(x), linestyle='--', linewidth=1, label='equal share ideal')
++            ax.set_xticks(x, [f'p{i+1} ({t} tickets)' for i, t in enumerate(TICKETS[config])])
++            ax.set_ylabel('cpu share (%)')
++            ax.set_ylim(bottom=0)
++            ax.set_title(f'{config}: {duration} requested ticks')
++            ax.legend(fontsize=8, ncol=2)
++        fig.tight_layout()
++        fig.savefig(plotdir / f'shares_{config}.png', dpi=180)
++        plt.close(fig)
++
++    # show how accuracy and variation change with run length
++    for metric, ylabel, filename in [('mean_abs_error', 'mean absolute error (pp)', 'error_vs_duration.png'),
++                                     ('std_dev', 'mean sample standard deviation (pp)', 'spread_vs_duration.png')]:
++        fig, ax = plt.subplots(figsize=(8, 4.5))
++        for mode in ('lottery', 'rr'):
++            for config in ('unequal', 'equal'):
++                rows = [r for r in summary if r['scheduler'] == mode and r['configuration'] == config]
++                durations = sorted({r['duration'] for r in rows})
++                x, y = [], []
++                for duration in durations:
++                    values = [r[metric] for r in rows if r['duration'] == duration and r[metric] is not None]
++                    if values:
++                        x.append(duration)
++                        y.append(mean(values))
++                if x:
++                    ax.plot(x, y, marker='o', label=f'{mode} {config}')
++        ax.set_xlabel('requested duration (ticks)')
++        ax.set_ylabel(ylabel)
++        ax.set_ylim(bottom=0)
++        if ax.lines:
++            ax.legend()
++        ax.grid(alpha=0.2)
++        fig.tight_layout()
++        fig.savefig(plotdir / filename, dpi=180)
++        plt.close(fig)
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument('log', type=Path)
++    parser.add_argument('--out', type=Path, default=Path('results'))
++    parser.add_argument('--require-full', action='store_true')
++    args = parser.parse_args()
++    try:
++        runs = read_runs(args.log)
++        if args.require_full:
++            check_full(runs)
++        raw, summary = calculate(runs)
++        args.out.mkdir(parents=True, exist_ok=True)
++        save_csv(args.out / 'results.csv', raw)
++        save_csv(args.out / 'summary.csv', summary)
++        make_plots(summary, args.out)
++    except (ValueError, OSError) as e:
++        parser.exit(1, f'error: {e}\n')
++    print(f'processed {len(runs)} runs and {len(raw)} worker records')
++    print('scheduler duration config process n ideal mean sd range mae weighted_mae')
++    for r in summary:
++        sd = 'n/a' if r['std_dev'] is None else f"{r['std_dev']:.2f}"
++        print(f"{r['scheduler']:7} {r['duration']:4} {r['configuration']:7} "
++              f"p{r['process']} {r['repetitions']:2} {r['ideal']:6.2f} "
++              f"{r['mean_share']:6.2f} {sd:>6} {r['spread']:6.2f} "
++              f"{r['mean_abs_error']:6.2f} {r['weighted_mae']:6.2f}")
++        if r['repetitions'] < 5:
++            print('  warning: fewer than five repetitions')
++
++
++if __name__ == '__main__':
++    main()
+--- /dev/null
++++ b/scripts/run_experiments.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""boot xv6 and save a real console log for analysis"""
++import argparse
++from pathlib import Path
++import subprocess
++import sys
++import pexpect
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument('--quick', action='store_true', help='short smoke test only')
++    parser.add_argument('--skip-usertests', action='store_true')
++    args = parser.parse_args()
++    root = Path(__file__).resolve().parent.parent
++    folder = root / ('results/quick' if args.quick else 'results')
++    folder.mkdir(parents=True, exist_ok=True)
++    log = folder / 'session.log'
++    subprocess.run(['make', 'clean'], cwd=root, check=True)
++    with log.open('w') as f:
++        child = pexpect.spawn('make', ['qemu', 'CPUS=1'], cwd=str(root),
++                              encoding='utf-8', codec_errors='replace', timeout=7200)
++        child.logfile_read = f
++        try:
++            child.expect_exact('init: starting sh')
++            child.expect_exact('$ ')
++            child.sendline('lotterytest 20' if args.quick else 'lotterytest 100')
++            child.expect_exact(['CORE CALLS AND WORKER CHECKS PASSED', 'CORE CHECKS FAILED'])
++            if child.after != 'CORE CALLS AND WORKER CHECKS PASSED':
++                raise RuntimeError('core tests failed')
++            child.expect_exact('$ ')
++            if not args.skip_usertests and not args.quick:
++                child.sendline('usertests')
++                child.expect_exact('ALL TESTS PASSED')
++                child.expect_exact('$ ')
++            if args.quick:
++                commands = ['lotterybench lottery 20 2 unequal', 'lotterybench rr 20 2 unequal']
++            else:
++                commands = ['lotterybench all']
++            for command in commands:
++                print('running:', command, flush=True)
++                child.sendline(command)
++                child.expect_exact(['BENCH DONE', 'BENCH FAILED'])
++                if child.after != 'BENCH DONE':
++                    raise RuntimeError('benchmark failed')
++                child.expect_exact('$ ')
++        finally:
++            if child.isalive():
++                child.sendcontrol('a')
++                child.send('x')
++                try:
++                    child.expect(pexpect.EOF, timeout=10)
++                except pexpect.TIMEOUT:
++                    child.close(force=True)
++    command = [sys.executable, str(root / 'scripts/analyze.py'), str(log), '--out', str(folder)]
++    if not args.quick:
++        command.append('--require-full')
++    subprocess.run(command, cwd=root, check=True)
++
++
++if __name__ == '__main__':
++    main()
+--- /dev/null
++++ b/scripts/test_analysis.py
+@@ -0,0 +1,42 @@
++#!/usr/bin/env python3
++"""check the analysis math using artificial data, not xv6 measurements"""
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from math import isclose
++from analyze import read_runs, calculate, check_full
++
++
++def main():
++    with TemporaryDirectory() as folder:
++        log = Path(folder) / 'test.log'
++        lines = []
++        for run, first in enumerate([19, 14, 20, 15, 17], 1):
++            counts = [first, 100 - first - 50, 50]
++            for i, tickets in enumerate([10, 20, 30]):
++                lines.append(f'BENCH,lottery,100,unequal,{run},{i+1},{tickets},{counts[i]},100')
++        log.write_text('\n'.join(lines) + '\n')
++        runs = read_runs(log)
++        raw, summary = calculate(runs)
++        assert len(raw) == 15
++        assert isclose(summary[0]['mean_share'], 17)
++        assert isclose(summary[0]['spread'], 6)
++        assert isclose(summary[0]['std_dev'], (26 / 4) ** 0.5)
++        assert isclose(summary[0]['ideal'], 100 / 6)
++        try:
++            check_full(runs)
++        except ValueError:
++            pass
++        else:
++            raise AssertionError('incomplete experiment was accepted')
++        log.write_text('\n'.join(lines + [lines[0]]) + '\n')
++        try:
++            calculate(read_runs(log))
++        except ValueError:
++            pass
++        else:
++            raise AssertionError('duplicate row was accepted')
++    print('analysis checks passed (artificial input only)')
++
++
++if __name__ == '__main__':
++    main()
+--- /dev/null
++++ b/results/README.txt
+@@ -0,0 +1,4 @@
++No real QEMU measurements are included in this source package.
++Run the benchmark using the instructions in LOTTERY_README.txt.
++The full run generates session.log, results.csv, summary.csv and plots/.
++Do not use quick-test or synthetic values as final experimental results.
